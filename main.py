@@ -1,0 +1,396 @@
+
+import os
+from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from pymongo import MongoClient, DESCENDING
+from pymongo.errors import DuplicateKeyError, PyMongoError
+from bson import ObjectId
+from bson.errors import InvalidId
+from dotenv import load_dotenv
+load_dotenv()
+
+MONGO_URI = os.getenv("MONGO_URI")
+API_KEY = os.getenv("API_KEY")
+
+if not MONGO_URI:
+    raise RuntimeError("Falta configurar MONGO_URI")
+
+if not API_KEY:
+    raise RuntimeError("Falta configurar API_KEY")
+
+client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=10000)
+db = client["wheels_alpes_nosql"]
+resenas = db["resenas"]
+calificaciones = db["calificaciones"]
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    client.admin.command("ping")
+    yield
+    client.close()
+
+app = FastAPI(
+    title="Wheels Alpes API",
+    description="API para gestionar resenas y calificaciones",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
+
+def verificar_api_key(x_api_key: str):
+    if x_api_key != API_KEY:
+        raise HTTPException(401, "API Key invalida")
+
+
+def convertir_valores(datos):
+    resultado = {}
+
+    for campo, valor in datos.items():
+        if isinstance(valor, datetime):
+            resultado[campo] = valor.isoformat()
+        elif isinstance(valor, ObjectId):
+            resultado[campo] = str(valor)
+        elif isinstance(valor, dict):
+            resultado[campo] = convertir_valores(valor)
+        else:
+            resultado[campo] = valor
+
+    return resultado
+
+
+def convertir_documento(documento):
+    documento["_id"] = str(documento["_id"])
+    return convertir_valores(documento)
+
+
+def obtener_resena(id_resena):
+    try:
+        documento = resenas.find_one({"_id": ObjectId(id_resena)})
+    except (InvalidId, TypeError):
+        raise HTTPException(400, "Identificador invalido")
+
+    if documento is None:
+        raise HTTPException(404, "Resena no encontrada")
+
+    return documento
+
+class ResenaIn(BaseModel):
+    id_viaje: int
+    documento_pasajero: int
+    documento_conductor: int
+    calificacion: int = Field(ge=1, le=5)
+    comentario: str = Field(min_length=1)
+
+class ResenaUpdate(BaseModel):
+    calificacion: int = Field(ge=1, le=5)
+    comentario: str = Field(min_length=1)
+
+class RespuestaIn(BaseModel):
+    texto: str = Field(min_length=1)
+
+class CalificacionIn(BaseModel):
+    id_viaje: int
+    documento_conductor: int
+    documento_pasajero: int
+    puntuacion: int = Field(ge=1, le=5)
+    comentario: str | None = None
+
+@app.get("/")
+def inicio():
+    return {
+        "estado": "API funcionando correctamente",
+        "proyecto": "Wheels Alpes",
+        "base_datos": "wheels_alpes_nosql"
+    }
+
+@app.get("/health")
+def health():
+    try:
+        client.admin.command("ping")
+        return {"estado": "conexion MongoDB correcta"}
+    except PyMongoError:
+        raise HTTPException(503, "No se pudo conectar con MongoDB")
+
+@app.post("/resenas", status_code=201)
+def crear_resena(datos: ResenaIn, x_api_key: str = Header(...)):
+    verificar_api_key(x_api_key)
+
+    fecha = datetime.now(timezone.utc)
+
+    documento = {
+        "id_viaje": datos.id_viaje,
+        "documento_pasajero": datos.documento_pasajero,
+        "documento_conductor": datos.documento_conductor,
+        "fecha_creacion": fecha,
+        "fecha_actualizacion": fecha,
+        "calificacion": datos.calificacion,
+        "comentario": datos.comentario,
+        "estado": "publicada",
+        "eliminacion": None,
+        "respuesta_conductor": None,
+        "votos_utilidad": 0
+    }
+
+    try:
+        resultado = resenas.insert_one(documento)
+    except DuplicateKeyError:
+        raise HTTPException(409, "El pasajero ya ha creado una resena para este viaje")
+    except PyMongoError as error:
+        raise HTTPException(400, str(error))
+
+    return {
+        "mensaje": "Resena creada correctamente",
+        "id": str(resultado.inserted_id)
+    }
+
+@app.put("/resenas/{id_resena}")
+def editar_resena(
+    id_resena: str,
+    datos: ResenaUpdate,
+    documento_pasajero: int,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+    documento = obtener_resena(id_resena)
+
+    if documento["documento_pasajero"] != documento_pasajero:
+        raise HTTPException(403, "No puedes editar esta resena")
+
+    if documento["estado"] == "eliminada":
+        raise HTTPException(400, "La resena fue eliminada")
+
+    resultado = resenas.update_one(
+        {"_id": documento["_id"]},
+        {
+            "$set": {
+                "calificacion": datos.calificacion,
+                "comentario": datos.comentario,
+                "fecha_actualizacion": datetime.now(timezone.utc)
+            }
+        }
+    )
+
+    return {
+        "mensaje": "Resena actualizada correctamente",
+        "modificados": resultado.modified_count
+    }
+
+
+@app.delete("/resenas/{id_resena}")
+def eliminar_resena(
+    id_resena: str,
+    documento_pasajero: int,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+    documento = obtener_resena(id_resena)
+
+    if documento["documento_pasajero"] != documento_pasajero:
+        raise HTTPException(403, "No puedes eliminar esta resena")
+
+    if documento["estado"] == "eliminada":
+        raise HTTPException(400, "La resena ya fue eliminada")
+
+    fecha = datetime.now(timezone.utc)
+
+    resenas.update_one(
+        {"_id": documento["_id"]},
+        {
+            "$set": {
+                "estado": "eliminada",
+                "fecha_actualizacion": fecha,
+                "eliminacion": {
+                    "fecha": fecha,
+                    "eliminado_por": "pasajero"
+                }
+            }
+        }
+    )
+
+    return {"mensaje": "Resena eliminada correctamente"}
+
+
+@app.get("/conductores/{documento_conductor}/resenas")
+def consultar_resenas(
+    documento_conductor: int,
+    orden: str = Query("fecha", pattern="^(fecha|utilidad)$"),
+    pagina: int = Query(1, ge=1),
+    por_pagina: int = Query(10, ge=1, le=100)
+):
+    campo = "fecha_creacion" if orden == "fecha" else "votos_utilidad"
+
+    filtro = {
+        "documento_conductor": documento_conductor,
+        "estado": {"$in": ["publicada", "destacada"]}
+    }
+
+    cursor = (
+        resenas.find(filtro)
+        .sort(campo, DESCENDING)
+        .skip((pagina - 1) * por_pagina)
+        .limit(por_pagina)
+    )
+
+    return {
+        "total": resenas.count_documents(filtro),
+        "pagina": pagina,
+        "resenas": [convertir_documento(d) for d in cursor]
+    }
+
+
+@app.get("/pasajeros/{documento_pasajero}/historial")
+def historial_pasajero(
+    documento_pasajero: int,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+
+    cursor = resenas.find({
+        "documento_pasajero": documento_pasajero
+    }).sort("fecha_creacion", DESCENDING)
+
+    return [convertir_documento(d) for d in cursor]
+
+
+@app.post("/calificaciones", status_code=201)
+def crear_calificacion(
+    datos: CalificacionIn,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+
+    documento = {
+        "id_viaje": datos.id_viaje,
+        "documento_conductor": datos.documento_conductor,
+        "documento_pasajero": datos.documento_pasajero,
+        "fecha": datetime.now(timezone.utc),
+        "puntuacion": datos.puntuacion,
+        "comentario": datos.comentario
+    }
+
+    try:
+        resultado = calificaciones.insert_one(documento)
+    except DuplicateKeyError:
+        raise HTTPException(409, "El conductor ya califico a este pasajero en este viaje")
+    except PyMongoError as error:
+        raise HTTPException(400, str(error))
+
+    return {
+        "mensaje": "Calificacion creada correctamente",
+        "id": str(resultado.inserted_id)
+    }
+
+
+@app.put("/resenas/{id_resena}/respuesta")
+def responder_resena(
+    id_resena: str,
+    datos: RespuestaIn,
+    documento_conductor: int,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+    documento = obtener_resena(id_resena)
+
+    if documento["documento_conductor"] != documento_conductor:
+        raise HTTPException(403, "No puedes responder esta resena")
+
+    if documento["estado"] == "eliminada":
+        raise HTTPException(400, "La resena fue eliminada")
+
+    resenas.update_one(
+        {"_id": documento["_id"]},
+        {
+            "$set": {
+                "respuesta_conductor": {
+                    "texto": datos.texto,
+                    "fecha": datetime.now(timezone.utc)
+                }
+            }
+        }
+    )
+
+    return {"mensaje": "Respuesta guardada correctamente"}
+
+@app.delete("/resenas/{id_resena}/moderacion")
+def moderar_resena(
+    id_resena: str,
+    documento_conductor: int,
+    motivo: str,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+    documento = obtener_resena(id_resena)
+
+    if documento["documento_conductor"] != documento_conductor:
+        raise HTTPException(403, "No puedes moderar esta resena")
+
+    fecha = datetime.now(timezone.utc)
+
+    resenas.update_one(
+        {"_id": documento["_id"]},
+        {
+            "$set": {
+                "estado": "eliminada",
+                "fecha_actualizacion": fecha,
+                "eliminacion": {
+                    "fecha": fecha,
+                    "eliminado_por": "conductor",
+                    "motivo": motivo
+                }
+            }
+        }
+    )
+
+    return {"mensaje": "Resena retirada del perfil publico"}
+
+@app.get("/conductores/{documento_conductor}/historial")
+def historial_conductor(
+    documento_conductor: int,
+    orden: str = Query("fecha", pattern="^(fecha|calificacion)$"),
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+
+    campo = "fecha_creacion" if orden == "fecha" else "calificacion"
+
+    cursor = (
+        resenas.find({"documento_conductor": documento_conductor})
+        .sort(campo, DESCENDING)
+    )
+
+    return [convertir_documento(d) for d in cursor]
+
+@app.get("/pasajeros/{documento_pasajero}/calificaciones")
+def consultar_calificaciones(
+    documento_pasajero: int,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+
+    cursor = calificaciones.find({
+        "documento_pasajero": documento_pasajero
+    }).sort("fecha", DESCENDING)
+
+    return [convertir_documento(d) for d in cursor]
+
+@app.get("/estadisticas")
+def estadisticas(x_api_key: str = Header(...)):
+    verificar_api_key(x_api_key)
+
+    return {
+        "total_resenas": resenas.count_documents({}),
+        "resenas_publicadas": resenas.count_documents({"estado": "publicada"}),
+        "resenas_eliminadas": resenas.count_documents({"estado": "eliminada"}),
+        "total_calificaciones": calificaciones.count_documents({})
+    }
