@@ -106,6 +106,7 @@ class CalificacionIn(BaseModel):
     puntuacion: int = Field(ge=1, le=5)
     comentario: str | None = None
 
+
 @app.get("/")
 def inicio():
     return {
@@ -383,6 +384,63 @@ def consultar_calificaciones(
     }).sort("fecha", DESCENDING)
 
     return [convertir_documento(d) for d in cursor]
+
+
+@app.get("/resenas/ranking")
+def resenas_para_ranking(
+    fecha_inicio: str,
+    fecha_fin: str,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+
+    try:
+        inicio = datetime.strptime(
+            fecha_inicio, "%Y-%m-%d"
+        ).replace(tzinfo=timezone.utc)
+
+        fin = datetime.strptime(
+            fecha_fin, "%Y-%m-%d"
+        ).replace(tzinfo=timezone.utc)
+
+        if fin < inicio:
+            raise HTTPException(
+                400, "La fecha final debe ser posterior a la inicial"
+            )
+
+        from datetime import timedelta
+        fin_exclusivo = fin + timedelta(days=1)
+
+    except ValueError:
+        raise HTTPException(
+            400, "Usa el formato de fecha YYYY-MM-DD"
+        )
+
+    filtro = {
+        "estado": {"$in": ["publicada", "destacada"]},
+        "fecha_creacion": {
+            "$gte": inicio,
+            "$lt": fin_exclusivo
+        }
+    }
+
+    cursor = resenas.find(
+        filtro,
+        {
+            "_id": 1,
+            "id_viaje": 1,
+            "documento_conductor": 1,
+            "calificacion": 1,
+            "fecha_creacion": 1
+        }
+    ).sort("fecha_creacion", DESCENDING)
+
+    return {
+        "total": resenas.count_documents(filtro),
+        "resenas": [
+            convertir_documento(d) for d in cursor
+        ]
+    }
 
 @app.get("/estadisticas")
 def estadisticas(x_api_key: str = Header(...)):
