@@ -442,6 +442,73 @@ def resenas_para_ranking(
         ]
     }
 
+@app.get("/conductores/{documento_conductor}/evolucion")
+def evolucion_reputacion(
+    documento_conductor: int,
+    anio: int = Query(..., ge=2020, le=2100),
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+
+    inicio = datetime(anio, 1, 1, tzinfo=timezone.utc)
+    fin = datetime(anio + 1, 1, 1, tzinfo=timezone.utc)
+
+    pipeline = [
+        {
+            "$match": {
+                "documento_conductor": documento_conductor,
+                "estado": {"$in": ["publicada", "destacada"]},
+                "fecha_creacion": {
+                    "$gte": inicio,
+                    "$lt": fin
+                }
+            }
+        },
+        {
+            "$group": {
+                "_id": {
+                    "$month": "$fecha_creacion"
+                },
+                "promedio": {"$avg": "$calificacion"},
+                "total_resenas": {"$sum": 1}
+            }
+        }
+    ]
+
+    resultados = list(resenas.aggregate(pipeline))
+
+    promedios = {}
+
+    for resultado in resultados:
+        mes = resultado["_id"]
+        promedios[mes] = {
+            "promedio": round(resultado["promedio"], 2),
+            "total_resenas": resultado["total_resenas"]
+        }
+
+    meses = []
+
+    for mes in range(1, 13):
+        dato = promedios.get(mes)
+
+        meses.append({
+            "mes": mes,
+            "nombre_mes": [
+                "Enero", "Febrero", "Marzo", "Abril",
+                "Mayo", "Junio", "Julio", "Agosto",
+                "Septiembre", "Octubre", "Noviembre",
+                "Diciembre"
+            ][mes - 1],
+            "promedio": dato["promedio"] if dato else None,
+            "total_resenas": dato["total_resenas"] if dato else 0
+        })
+
+    return {
+        "documento_conductor": documento_conductor,
+        "anio": anio,
+        "meses": meses
+    }
+    
 @app.get("/estadisticas")
 def estadisticas(x_api_key: str = Header(...)):
     verificar_api_key(x_api_key)
