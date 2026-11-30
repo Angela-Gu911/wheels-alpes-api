@@ -428,6 +428,7 @@ def resenas_para_ranking(
         filtro,
         {
             "_id": 1,
+            "respuesta_conductor": 1,
             "id_viaje": 1,
             "documento_conductor": 1,
             "calificacion": 1,
