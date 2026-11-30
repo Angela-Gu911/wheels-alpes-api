@@ -457,7 +457,8 @@ def evolucion_reputacion(
     pipeline = [
         {
             "$match": {
-                "documento_conductor": documento_conductor,
+                "documento_conductor": {
+                "$in": [documento_conductor, str(documento_conductor)]},
                 "estado": {"$in": ["publicada", "destacada"]},
                 "fecha_creacion": {
                     "$gte": inicio,
