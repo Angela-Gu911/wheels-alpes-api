@@ -587,3 +587,70 @@ def estadisticas(x_api_key: str = Header(...)):
         "resenas_eliminadas": resenas.count_documents({"estado": "eliminada"}),
         "total_calificaciones": calificaciones.count_documents({})
     }
+    
+class ComparativoIn(BaseModel):
+    documentos: list[int] = Field(min_length=1)
+
+
+@app.post("/conductores/comparativo")
+def comparativo_conductores(
+    datos: ComparativoIn,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+
+    # Se aceptan int y str porque algunos documentos pudieron guardarse como texto
+    ids = datos.documentos + [str(d) for d in datos.documentos]
+
+    pipeline = [
+        {"$match": {
+            "documento_conductor": {"$in": ids},
+            "estado": {"$in": ["publicada", "destacada"]}
+        }},
+        {"$group": {
+            "_id": {"$toString": "$documento_conductor"},
+            "promedio": {"$avg": "$calificacion"},
+            "total_resenas": {"$sum": 1},
+            "respondidas": {"$sum": {
+                "$cond": [
+                    {"$eq": [{"$type": "$respuesta_conductor"}, "object"]}, 1, 0
+                ]
+            }}
+        }},
+        {"$addFields": {
+            "porcentaje_respuestas": {
+                "$round": [
+                    {"$multiply": [
+                        {"$divide": ["$respondidas", "$total_resenas"]}, 100
+                    ]}, 2
+                ]
+            }
+        }},
+        {"$sort": {"promedio": -1}}
+    ]
+
+    stats = {r["_id"]: r for r in resenas.aggregate(pipeline)}
+
+    # Promedio zonal ponderado por número de reseñas
+    suma = sum(r["promedio"] * r["total_resenas"] for r in stats.values())
+    total = sum(r["total_resenas"] for r in stats.values())
+    promedio_zonal = round(suma / total, 2) if total else None
+
+    conductores = []
+    for doc in datos.documentos:
+        r = stats.get(str(doc))
+        promedio = round(r["promedio"], 2) if r else None
+        conductores.append({
+            "documento_conductor": doc,
+            "promedio": promedio,
+            "total_resenas": r["total_resenas"] if r else 0,
+            "porcentaje_respuestas": r["porcentaje_respuestas"] if r else 0,
+            "bajo_promedio_zonal": (
+                promedio is not None and promedio_zonal is not None
+                and promedio < promedio_zonal
+            )
+        })
+
+    conductores.sort(key=lambda c: (c["promedio"] is None, -(c["promedio"] or 0)))
+
+    return {"promedio_zonal": promedio_zonal, "conductores": conductores}
