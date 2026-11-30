@@ -510,6 +510,72 @@ def evolucion_reputacion(
         "anio": anio,
         "meses": meses
     }
+
+@app.get("/conductores/{documento_conductor}/estadisticas")
+def estadisticas_conductor(
+    documento_conductor: int,
+    x_api_key: str = Header(...)
+):
+    verificar_api_key(x_api_key)
+
+    filtro_base = {
+        "documento_conductor": {
+            "$in": [documento_conductor, str(documento_conductor)]
+        }
+    }
+
+    filtro_publicadas = {
+        **filtro_base,
+        "estado": {"$in": ["publicada", "destacada"]}
+    }
+
+    filtro_eliminadas = {
+        **filtro_base,
+        "estado": "eliminada"
+    }
+
+    total = resenas.count_documents(filtro_base)
+
+    publicadas = resenas.count_documents(filtro_publicadas)
+
+    eliminadas = resenas.count_documents(filtro_eliminadas)
+
+    respondidas = resenas.count_documents({
+        **filtro_publicadas,
+        "respuesta_conductor": {"$ne": None}
+    })
+
+    resultado = list(resenas.aggregate([
+        {"$match": filtro_publicadas},
+        {
+            "$group": {
+                "_id": None,
+                "promedio_calificacion": {
+                    "$avg": "$calificacion"
+                }
+            }
+        }
+    ]))
+
+    promedio = (
+        round(resultado[0]["promedio_calificacion"], 2)
+        if resultado else None
+    )
+
+    porcentaje = (
+        round((respondidas / publicadas) * 100, 2)
+        if publicadas > 0 else 0
+    )
+
+    return {
+        "documento_conductor": documento_conductor,
+        "total_resenas": total,
+        "resenas_publicadas": publicadas,
+        "resenas_eliminadas": eliminadas,
+        "promedio_calificacion": promedio,
+        "resenas_respondidas": respondidas,
+        "porcentaje_respuestas": porcentaje
+    }
     
 @app.get("/estadisticas")
 def estadisticas(x_api_key: str = Header(...)):
